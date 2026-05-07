@@ -12,6 +12,8 @@ A web-based anonymous voice chat platform that connects random strangers in real
 - 🎨 **Beautiful UI**: Dark green theme inspired by modern design
 - ⚡ **Low Latency**: Direct peer-to-peer connections
 - 🔒 **Privacy Focused**: No data storage or user tracking
+- 📊 **Live Metrics**: See server identity, queue depth, and match activity
+- ♻️ **Recovery Ready**: Heartbeats and reconnect logic help preserve sessions
 
 ## Tech Stack
 
@@ -27,7 +29,8 @@ A web-based anonymous voice chat platform that connects random strangers in real
 - **FastAPI** - Modern Python web framework
 - **WebSockets** - Real-time bidirectional communication
 - **Uvicorn** - ASGI server
-- **In-memory state** - No database required
+- **SQLite-backed shared state** - Session presence, matchmaking, and outbox delivery
+- **Optional Redis pub/sub** - Cluster messaging and cross-instance delivery
 
 ## Architecture
 
@@ -59,6 +62,15 @@ A web-based anonymous voice chat platform that connects random strangers in real
    - Peer-to-peer audio transmission
    - NAT traversal using STUN servers
    - Low-latency communication
+
+4. **Shared Session Store (SQLite)**
+   - Persists live session state outside process memory
+   - Tracks server assignment, match state, and stale-session cleanup
+   - Supports multiple backend instances through a shared DB file
+
+5. **Optional Redis Bus**
+   - Publishes cross-instance messages when `REDIS_URL` is configured
+   - Routes match, chat, and broadcast events between backend nodes
 
 ## Getting Started
 
@@ -172,6 +184,12 @@ call_me/
 - `match_found`: Partner found (includes initiator flag)
 - `partner_disconnected`: Partner left the call
 - `offer` / `answer` / `ice_candidate`: Forwarded signaling messages
+- `server_info`: Server identity and runtime metrics
+- `online_count`: Cluster-wide active session count
+- `heartbeat_ack`: Heartbeat response with metrics and latency data
+
+### Client → Server
+- `heartbeat`: Keepalive ping used for session recovery and stale-session cleanup
 
 ## Parallel & Distributed Computing Concepts
 
@@ -179,10 +197,10 @@ This project demonstrates several key concepts:
 
 1. **Concurrent Connections**: Multiple users connected simultaneously
 2. **Distributed Nodes**: Each client acts as an independent node
-3. **Real-time Coordination**: Central server coordinates peer matching
+3. **Real-time Coordination**: Matchmaking is coordinated through shared session state
 4. **Peer-to-Peer Communication**: Direct audio streams between clients
-5. **Event-driven Architecture**: WebSocket-based messaging
-6. **Stateful Session Management**: Tracking active connections and matches
+5. **Event-driven Architecture**: WebSocket-based messaging with heartbeats and outbox delivery
+6. **Stateful Session Management**: Tracking active connections, matches, and server assignment outside process memory
 
 ## Future Enhancements
 

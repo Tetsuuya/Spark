@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useRef, useState, useCallback } from 'react';
+import { useEffect, useRef, useState, useCallback, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import Link from 'next/link';
 import { Phone, PhoneOff, Mic, MicOff, SkipForward, Loader2, Send, User, Globe, X } from 'lucide-react';
 
@@ -17,6 +17,20 @@ const ICE_SERVERS = {
 
 type ConnectionState = 'disconnected' | 'connecting' | 'waiting' | 'connected';
 
+interface ServerMetrics {
+  server_id: string;
+  active_connections: number;
+  waiting_queue: number;
+  active_matches: number;
+  total_connections: number;
+  total_matches: number;
+  total_heartbeats: number;
+  online_count: number;
+  offline_count: number;
+  db_path: string;
+  timestamp: string;
+}
+
 interface ChatMessage {
   id: string;
   text: string;
@@ -25,13 +39,29 @@ interface ChatMessage {
 }
 
 export default function Home() {
-  const [userId] = useState(() => `user_${Math.random().toString(36).substr(2, 9)}`);
+  const [userId] = useState(() => {
+    if (typeof window === 'undefined') {
+      return `user_${Math.random().toString(36).substr(2, 9)}`;
+    }
+
+    const storedId = sessionStorage.getItem('spark_user_id');
+    if (storedId) {
+      return storedId;
+    }
+
+    const generatedId = `user_${Math.random().toString(36).substr(2, 9)}`;
+    sessionStorage.setItem('spark_user_id', generatedId);
+    return generatedId;
+  });
   const [connectionState, setConnectionState] = useState<ConnectionState>('disconnected');
   const [isMuted, setIsMuted] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [messageInput, setMessageInput] = useState('');
   const [onlineCount, setOnlineCount] = useState<number>(0);
+  const [serverId, setServerId] = useState<string>('local');
+  const [serverMetrics, setServerMetrics] = useState<ServerMetrics | null>(null);
+  const [heartbeatLatency, setHeartbeatLatency] = useState<number | null>(null);
   const [interests, setInterests] = useState<string[]>([]);
   const [interestInput, setInterestInput] = useState<string>('');
   const [genderPreference, setGenderPreference] = useState<string>('any');
@@ -41,6 +71,9 @@ export default function Home() {
   const [showFireAnimation, setShowFireAnimation] = useState(false);
   
   const wsRef = useRef<WebSocket | null>(null);
+  const shouldReconnectRef = useRef(true);
+  const heartbeatIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const reconnectTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const peerConnectionRef = useRef<RTCPeerConnection | null>(null);
   const localStreamRef = useRef<MediaStream | null>(null);
   const remoteAudioRef = useRef<HTMLAudioElement>(null);
@@ -51,9 +84,43 @@ export default function Home() {
   const localAnalyserRef = useRef<AnalyserNode | null>(null);
   const remoteAnalyserRef = useRef<AnalyserNode | null>(null);
 
+  const clearHeartbeatTimers = () => {
+    if (heartbeatIntervalRef.current) {
+      clearInterval(heartbeatIntervalRef.current);
+      heartbeatIntervalRef.current = null;
+    }
+
+    if (reconnectTimeoutRef.current) {
+      clearTimeout(reconnectTimeoutRef.current);
+      reconnectTimeoutRef.current = null;
+    }
+  };
+
+  const startHeartbeat = () => {
+    clearHeartbeatTimers();
+    heartbeatIntervalRef.current = setInterval(() => {
+      if (wsRef.current?.readyState === WebSocket.OPEN) {
+        wsRef.current.send(
+          JSON.stringify({
+            type: 'heartbeat',
+            client_sent_at: Date.now(),
+            connection_state: connectionState,
+          })
+        );
+      }
+    }, 10000);
+  };
+
   // Initialize WebSocket connection
   const initializeWebSocket = useCallback(() => {
     if (wsRef.current?.readyState === WebSocket.OPEN) return;
+
+    if (wsRef.current?.readyState === WebSocket.CONNECTING) return;
+
+    if (reconnectTimeoutRef.current) {
+      clearTimeout(reconnectTimeoutRef.current);
+      reconnectTimeoutRef.current = null;
+    }
 
     const ws = new WebSocket(`${WS_URL}/${userId}`);
     wsRef.current = ws;
@@ -61,6 +128,7 @@ export default function Home() {
     ws.onopen = () => {
       console.log('WebSocket connected');
       setError(null);
+      startHeartbeat();
     };
 
     ws.onmessage = async (event) => {
@@ -69,6 +137,12 @@ export default function Home() {
 
       switch (message.type) {
         case 'connected':
+          if (message.server_id) {
+            setServerId(message.server_id);
+          }
+          if (message.metrics) {
+            setServerMetrics(message.metrics);
+          }
           setConnectionState('disconnected');
           break;
 
@@ -78,6 +152,9 @@ export default function Home() {
 
         case 'match_found':
           isInitiatorRef.current = message.is_initiator;
+          if (message.server_id) {
+            setServerId(message.server_id);
+          }
           setMessages([]); // Clear messages for new match
           setShowFireAnimation(true);
           setTimeout(() => setShowFireAnimation(false), 2000);
@@ -106,6 +183,32 @@ export default function Home() {
 
         case 'online_count':
           setOnlineCount(message.count);
+          if (message.server_id) {
+            setServerId(message.server_id);
+          }
+          break;
+
+        case 'server_info':
+          if (message.server_id) {
+            setServerId(message.server_id);
+          }
+          if (message.metrics) {
+            setServerMetrics(message.metrics);
+            setOnlineCount(message.metrics.online_count ?? 0);
+          }
+          break;
+
+        case 'heartbeat_ack':
+          if (message.server_id) {
+            setServerId(message.server_id);
+          }
+          if (message.metrics) {
+            setServerMetrics(message.metrics);
+            setOnlineCount((prev: number) => message.metrics.online_count ?? prev);
+          }
+          if (typeof message.client_sent_at === 'number') {
+            setHeartbeatLatency(Date.now() - message.client_sent_at);
+          }
           break;
       }
     };
@@ -119,13 +222,15 @@ export default function Home() {
     ws.onclose = () => {
       console.log('WebSocket disconnected');
       setConnectionState('disconnected');
-      setTimeout(() => {
-        if (connectionState !== 'disconnected') {
+      clearHeartbeatTimers();
+      wsRef.current = null;
+      if (shouldReconnectRef.current) {
+        reconnectTimeoutRef.current = setTimeout(() => {
           initializeWebSocket();
-        }
-      }, 3000);
+        }, 2000);
+      }
     };
-  }, [userId, connectionState]);
+  }, [userId, onlineCount]);
 
   // Get user media (microphone)
   const getUserMedia = async () => {
@@ -248,7 +353,7 @@ export default function Home() {
 
     // Add local stream tracks
     if (localStreamRef.current) {
-      localStreamRef.current.getTracks().forEach((track) => {
+      localStreamRef.current.getTracks().forEach((track: MediaStreamTrack) => {
         pc.addTrack(track, localStreamRef.current!);
       });
     }
@@ -385,7 +490,7 @@ export default function Home() {
       isMine: false,
       timestamp: new Date(),
     };
-    setMessages(prev => [...prev, newMessage]);
+    setMessages((prev: ChatMessage[]) => [...prev, newMessage]);
   };
 
   // Send chat message
@@ -399,7 +504,7 @@ export default function Home() {
       timestamp: new Date(),
     };
 
-    setMessages(prev => [...prev, newMessage]);
+    setMessages((prev: ChatMessage[]) => [...prev, newMessage]);
 
     if (wsRef.current?.readyState === WebSocket.OPEN) {
       wsRef.current.send(
@@ -414,7 +519,7 @@ export default function Home() {
   };
 
   // Handle Enter key in chat input
-  const handleKeyPress = (e: React.KeyboardEvent) => {
+  const handleKeyPress = (e: ReactKeyboardEvent<HTMLInputElement>) => {
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
       sendMessage();
@@ -432,6 +537,8 @@ export default function Home() {
       setError('Please select your gender before starting a call');
       return;
     }
+
+    shouldReconnectRef.current = true;
 
     if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
       initializeWebSocket();
@@ -467,9 +574,11 @@ export default function Home() {
 
   // End call
   const endCall = () => {
+    shouldReconnectRef.current = false;
+    clearHeartbeatTimers();
     peerConnectionRef.current?.close();
     peerConnectionRef.current = null;
-    localStreamRef.current?.getTracks().forEach((track) => track.stop());
+    localStreamRef.current?.getTracks().forEach((track: MediaStreamTrack) => track.stop());
     localStreamRef.current = null;
     wsRef.current?.close();
     wsRef.current = null;
@@ -478,6 +587,7 @@ export default function Home() {
     setError(null);
     setIsLocalTalking(false);
     setIsRemoteTalking(false);
+    setHeartbeatLatency(null);
     
     // Cleanup audio contexts
     if (localAudioContextRef.current) {
@@ -505,6 +615,7 @@ export default function Home() {
 
   // Initialize on mount
   useEffect(() => {
+    shouldReconnectRef.current = true;
     initializeWebSocket();
     return () => {
       endCall();
@@ -524,6 +635,11 @@ export default function Home() {
               {onlineCount} online
             </span>
           </div>
+          <div className="px-3 py-1 bg-[#2d3a2d]/70 rounded-full border border-[#4a5d4a]/60">
+            <span className="text-white/70 text-xs uppercase tracking-[0.2em]">
+              server {serverId}
+            </span>
+          </div>
         </div>
         <nav className="flex gap-8 text-sm mr-0 md:mr-8">
           <Link href="/about" className="text-white/80 hover:text-white transition-colors">About</Link>
@@ -531,6 +647,34 @@ export default function Home() {
           <Link href="/privacy" className="text-white/80 hover:text-white transition-colors">Privacy</Link>
         </nav>
       </header>
+
+      {/* Metrics Strip */}
+      <section className="grid grid-cols-2 lg:grid-cols-6 gap-3 mt-4 mb-6">
+        <div className="rounded-xl border border-[#4a5d4a] bg-[#2d3a2d]/70 px-4 py-3">
+          <div className="text-[10px] uppercase tracking-[0.25em] text-white/45">Server</div>
+          <div className="mt-1 text-sm text-white font-medium break-all">{serverId}</div>
+        </div>
+        <div className="rounded-xl border border-[#4a5d4a] bg-[#2d3a2d]/70 px-4 py-3">
+          <div className="text-[10px] uppercase tracking-[0.25em] text-white/45">Online</div>
+          <div className="mt-1 text-sm text-white font-medium">{serverMetrics?.online_count ?? onlineCount}</div>
+        </div>
+        <div className="rounded-xl border border-[#4a5d4a] bg-[#2d3a2d]/70 px-4 py-3">
+          <div className="text-[10px] uppercase tracking-[0.25em] text-white/45">Waiting</div>
+          <div className="mt-1 text-sm text-white font-medium">{serverMetrics?.waiting_queue ?? 0}</div>
+        </div>
+        <div className="rounded-xl border border-[#4a5d4a] bg-[#2d3a2d]/70 px-4 py-3">
+          <div className="text-[10px] uppercase tracking-[0.25em] text-white/45">Matches</div>
+          <div className="mt-1 text-sm text-white font-medium">{serverMetrics?.active_matches ?? 0}</div>
+        </div>
+        <div className="rounded-xl border border-[#4a5d4a] bg-[#2d3a2d]/70 px-4 py-3">
+          <div className="text-[10px] uppercase tracking-[0.25em] text-white/45">Heartbeat</div>
+          <div className="mt-1 text-sm text-white font-medium">{heartbeatLatency !== null ? `${heartbeatLatency}ms` : 'waiting'}</div>
+        </div>
+        <div className="rounded-xl border border-[#4a5d4a] bg-[#2d3a2d]/70 px-4 py-3">
+          <div className="text-[10px] uppercase tracking-[0.25em] text-white/45">Total matches</div>
+          <div className="mt-1 text-sm text-white font-medium">{serverMetrics?.total_matches ?? 0}</div>
+        </div>
+      </section>
 
       {/* Main Content - Split Layout */}
       <div className="flex-1 flex flex-col md:flex-row gap-6 overflow-hidden pr-0 md:pr-8">
