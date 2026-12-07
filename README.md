@@ -9,7 +9,7 @@ A web-based anonymous voice chat platform that connects random strangers in real
 - 🎭 **Anonymous**: No sign-up or authentication required
 - ⏭️ **Skip Functionality**: Move to the next person anytime
 - 🔇 **Mute/Unmute**: Control your microphone during calls
-- 🎨 **Beautiful UI**: Dark green theme inspired by modern design
+- 🎨 **Beautiful UI**: Dark theme built from the Spark flame colors
 - ⚡ **Low Latency**: Direct peer-to-peer connections
 - 🔒 **Privacy Focused**: No data storage or user tracking
 

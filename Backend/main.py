@@ -21,6 +21,18 @@ app.add_middleware(
 )
 
 
+MAX_INTERESTS = 8
+MAX_INTEREST_LENGTH = 24
+
+
+def clean_interests(interests) -> list:
+    """Normalize interests so that "Film" and "film " match"""
+    if not isinstance(interests, list):
+        return []
+    cleaned = [str(interest).strip().lower()[:MAX_INTEREST_LENGTH] for interest in interests[:MAX_INTERESTS]]
+    return [interest for interest in cleaned if interest]
+
+
 class ConnectionManager:
     def __init__(self):
         # Active WebSocket connections: {user_id: websocket}
@@ -51,86 +63,82 @@ class ConnectionManager:
         print(f"User {user_id} disconnected. Total connections: {len(self.active_connections)}")
         return None
         
-    async def find_match(self, user_id: str, interests: list = None, gender_pref: str = "any", user_gender: str = ""):
-        """Find a compatible partner for the user based on interests and gender preference"""
-        # Remove user from queue if they're already there
-        if user_id in self.waiting_queue:
-            del self.waiting_queue[user_id]
-        
-        interests = interests or []
+    def find_match(self, user_id: str, interests: list, gender_pref: str = "any", user_gender: str = ""):
+        """Find a compatible partner. Returns (partner_id, shared_interests), or (None, []) after queueing the user"""
+        self.waiting_queue.pop(user_id, None)
+
         best_match = None
-        best_score = 0
-        
-        print(f"Finding match for {user_id}: interests={interests}, gender_pref={gender_pref}, user_gender={user_gender}")
-        print(f"Waiting queue size: {len(self.waiting_queue)}")
-        
-        # Find compatible users in waiting queue
-        for waiting_id, waiting_data in list(self.waiting_queue.items()):
-            if waiting_id == user_id or waiting_id in self.matches:
+        best_shared = []
+
+        for waiting_id, waiting in self.waiting_queue.items():
+            if waiting_id in self.matches:
                 continue
-                
-            # Calculate compatibility score
-            score = 0
-            waiting_interests = waiting_data.get("interests", [])
-            waiting_gender_pref = waiting_data.get("gender_pref", "any")
-            waiting_user_gender = waiting_data.get("user_gender", "")
-            
-            print(f"Checking {waiting_id}: interests={waiting_interests}, gender_pref={waiting_gender_pref}, user_gender={waiting_user_gender}")
-            
-            # Check if gender preferences are compatible
-            # User A wants to match with gender_pref, so check if User B's gender matches
-            # User B wants to match with their gender_pref, so check if User A's gender matches
-            gender_compatible = True
-            
-            # Check if this user's preference matches the waiting user's gender
-            if gender_pref != "any" and waiting_user_gender:
-                if gender_pref != waiting_user_gender:
-                    gender_compatible = False
-                    print(f"  Gender incompatible: {user_id} wants {gender_pref} but {waiting_id} is {waiting_user_gender}")
-            
-            # Check if waiting user's preference matches this user's gender
-            if waiting_gender_pref != "any" and user_gender:
-                if waiting_gender_pref != user_gender:
-                    gender_compatible = False
-                    print(f"  Gender incompatible: {waiting_id} wants {waiting_gender_pref} but {user_id} is {user_gender}")
-            
-            if not gender_compatible:
-                continue  # Skip if gender preferences are incompatible
-            
-            print(f"  Gender compatible!")
-            
-            # Calculate interest overlap
-            if interests and waiting_interests:
-                common_interests = set(interests) & set(waiting_interests)
-                score = len(common_interests)
-                print(f"  Common interests: {common_interests}, score: {score}")
-            
-            # Prioritize matches with common interests
-            if score > best_score or (score == 0 and best_match is None):
+
+            # Both people's gender preferences have to fit
+            if gender_pref != "any" and waiting["user_gender"] and gender_pref != waiting["user_gender"]:
+                continue
+            if waiting["gender_pref"] != "any" and user_gender and waiting["gender_pref"] != user_gender:
+                continue
+
+            # Prefer whoever shares the most interests, then whoever has waited longest
+            shared = [interest for interest in interests if interest in waiting["interests"]]
+            if best_match is None or len(shared) > len(best_shared):
                 best_match = waiting_id
-                best_score = score
-                print(f"  New best match! Score: {best_score}")
-        
-        if best_match:
-            # Match found
-            del self.waiting_queue[best_match]
-            
-            # Create mutual match
-            self.matches[user_id] = best_match
-            self.matches[best_match] = user_id
-            
-            print(f"Matched {user_id} with {best_match} (score: {best_score})")
-            return best_match
-        else:
-            # No match found, add to waiting queue with preferences
+                best_shared = shared
+
+        if best_match is None:
             self.waiting_queue[user_id] = {
                 "interests": interests,
                 "gender_pref": gender_pref,
                 "user_gender": user_gender
             }
-            print(f"User {user_id} added to waiting queue. Queue size: {len(self.waiting_queue)}")
-            return None
-            
+            return None, []
+
+        del self.waiting_queue[best_match]
+        self.matches[user_id] = best_match
+        self.matches[best_match] = user_id
+        return best_match, best_shared
+
+    async def leave_partner(self, user_id: str):
+        """End the user's current match, if any, and tell the partner"""
+        partner_id = self.matches.pop(user_id, None)
+        if partner_id:
+            await self.notify_partner_disconnected(partner_id)
+
+    async def search(self, user_id: str, message: dict):
+        """Match the user with someone, or put them in the queue"""
+        await self.leave_partner(user_id)
+
+        partner_id, shared_interests = self.find_match(
+            user_id,
+            clean_interests(message.get("interests")),
+            message.get("gender_pref", "any"),
+            message.get("user_gender", "")
+        )
+
+        if not partner_id:
+            await self.send_to_user(user_id, {
+                "type": "waiting",
+                "message": "Looking for a partner...",
+                "timestamp": datetime.now().isoformat()
+            })
+            return
+
+        # Partner IDs stay on the server: an ID is all it takes to connect as that user
+        for recipient, is_initiator in ((user_id, True), (partner_id, False)):
+            await self.send_to_user(recipient, {
+                "type": "match_found",
+                "is_initiator": is_initiator,
+                "shared_interests": shared_interests,
+                "timestamp": datetime.now().isoformat()
+            })
+
+    def log_report(self, user_id: str):
+        """Log that a user reported their partner. Nothing that was said is kept"""
+        partner_id = self.matches.get(user_id)
+        if partner_id:
+            print(f"REPORT {datetime.now().isoformat()}: {user_id} reported {partner_id}", flush=True)
+
     async def send_to_user(self, user_id: str, message: dict):
         """Send a message to a specific user"""
         if user_id in self.active_connections:
@@ -211,81 +219,19 @@ async def websocket_endpoint(websocket: WebSocket, user_id: str):
             
             print(f"Received from {user_id}: {message_type}")
             
-            if message_type == "find_match":
-                # User wants to find a new partner
-                interests = message.get("interests", [])
-                gender_pref = message.get("gender_pref", "any")
-                user_gender = message.get("user_gender", "")
-                
-                partner_id = await manager.find_match(user_id, interests, gender_pref, user_gender)
-                
-                if partner_id:
-                    # Match found - notify both users
-                    await manager.send_to_user(user_id, {
-                        "type": "match_found",
-                        "partner_id": partner_id,
-                        "is_initiator": True,
-                        "timestamp": datetime.now().isoformat()
-                    })
-                    await manager.send_to_user(partner_id, {
-                        "type": "match_found",
-                        "partner_id": user_id,
-                        "is_initiator": False,
-                        "timestamp": datetime.now().isoformat()
-                    })
-                else:
-                    # No match yet - user added to queue
-                    await manager.send_to_user(user_id, {
-                        "type": "waiting",
-                        "message": "Looking for a partner...",
-                        "timestamp": datetime.now().isoformat()
-                    })
-                    
-            elif message_type == "skip":
-                # User wants to skip current partner
-                if user_id in manager.matches:
-                    partner_id = manager.matches[user_id]
-                    
-                    # Notify partner
-                    await manager.notify_partner_disconnected(partner_id)
-                    
-                    # Remove match
-                    del manager.matches[user_id]
-                    if partner_id in manager.matches:
-                        del manager.matches[partner_id]
-                    
-                    # Find new match with same preferences
-                    interests = message.get("interests", [])
-                    gender_pref = message.get("gender_pref", "any")
-                    user_gender = message.get("user_gender", "")
-                    new_partner = await manager.find_match(user_id, interests, gender_pref, user_gender)
-                    if new_partner:
-                        await manager.send_to_user(user_id, {
-                            "type": "match_found",
-                            "partner_id": new_partner,
-                            "is_initiator": True,
-                            "timestamp": datetime.now().isoformat()
-                        })
-                        await manager.send_to_user(new_partner, {
-                            "type": "match_found",
-                            "partner_id": user_id,
-                            "is_initiator": False,
-                            "timestamp": datetime.now().isoformat()
-                        })
-                    else:
-                        await manager.send_to_user(user_id, {
-                            "type": "waiting",
-                            "message": "Looking for a new partner...",
-                            "timestamp": datetime.now().isoformat()
-                        })
-                        
+            if message_type in ["find_match", "skip"]:
+                # Find a partner, leaving the current one first
+                await manager.search(user_id, message)
+
+            elif message_type == "report":
+                manager.log_report(user_id)
+
             elif message_type in ["offer", "answer", "ice_candidate"]:
                 # WebRTC signaling messages - forward to partner
                 if user_id in manager.matches:
                     partner_id = manager.matches[user_id]
                     await manager.send_to_user(partner_id, {
                         "type": message_type,
-                        "from": user_id,
                         "data": message.get("data"),
                         "timestamp": datetime.now().isoformat()
                     })
@@ -296,7 +242,6 @@ async def websocket_endpoint(websocket: WebSocket, user_id: str):
                     partner_id = manager.matches[user_id]
                     await manager.send_to_user(partner_id, {
                         "type": "chat_message",
-                        "from": user_id,
                         "message": message.get("message"),
                         "timestamp": datetime.now().isoformat()
                     })
